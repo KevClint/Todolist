@@ -1,282 +1,449 @@
-<?php 
-require 'db_conn.php';
+<?php
+require __DIR__ . '/db_conn.php';
 
-// Get filter from URL
-$filter = isset($_GET['filter']) ? $_GET['filter'] : 'all';
-$search = isset($_GET['search']) ? $_GET['search'] : '';
+function ensureColumn(PDO $conn, string $column, string $definition): void
+{
+    $stmt = $conn->prepare("SHOW COLUMNS FROM todos LIKE ?");
+    $stmt->execute([$column]);
+    if (!$stmt->fetch(PDO::FETCH_ASSOC)) {
+        $conn->exec("ALTER TABLE todos ADD COLUMN {$column} {$definition}");
+    }
+}
 
-// Base query
-$baseQuery = "SELECT * FROM todos";
-$countQuery = "SELECT COUNT(*) as count FROM todos";
+$conn->exec("CREATE TABLE IF NOT EXISTS lists (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    name VARCHAR(120) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uniq_lists_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+ensureColumn($conn, 'important', 'TINYINT(1) NOT NULL DEFAULT 0');
+ensureColumn($conn, 'reminder_at', 'DATETIME NULL DEFAULT NULL');
+ensureColumn($conn, 'list_id', 'INT UNSIGNED NULL DEFAULT NULL');
+
+$conn->exec("INSERT IGNORE INTO lists(name) VALUES ('Work'), ('Personal'), ('Errands')");
+
+$view = $_GET['view'] ?? 'my-day';
+$selectedListId = isset($_GET['list_id']) ? (int)$_GET['list_id'] : 0;
+$searchQuery = trim($_GET['q'] ?? '');
+$statusFilter = $_GET['status'] ?? 'all';
+$sortBy = $_GET['sort'] ?? 'due_asc';
+$allowedViews = ['my-day', 'important', 'planned', 'tasks', 'list'];
+if (!in_array($view, $allowedViews, true)) {
+    $view = 'my-day';
+}
+if (!in_array($statusFilter, ['all', 'active', 'completed'], true)) {
+    $statusFilter = 'all';
+}
+if (!in_array($sortBy, ['due_asc', 'due_desc', 'newest', 'oldest', 'title'], true)) {
+    $sortBy = 'due_asc';
+}
+
+$today = date('Y-m-d');
+$viewTitleMap = [
+    'my-day' => 'My Day',
+    'important' => 'Important',
+    'planned' => 'Planned',
+    'tasks' => 'Tasks',
+    'list' => 'List',
+];
+$currentList = $viewTitleMap[$view];
+$todayLabel = date('l, F j');
+
+$counts = [
+    'my-day' => 0,
+    'important' => 0,
+    'planned' => 0,
+    'tasks' => 0,
+];
+
+$counts['my-day'] = (int)$conn->query("SELECT COUNT(*) FROM todos WHERE DATE(COALESCE(due_date, date_time)) = CURDATE()")
+    ->fetchColumn();
+$counts['important'] = (int)$conn->query("SELECT COUNT(*) FROM todos WHERE important = 1")
+    ->fetchColumn();
+$counts['planned'] = (int)$conn->query("SELECT COUNT(*) FROM todos WHERE due_date IS NOT NULL")
+    ->fetchColumn();
+$counts['tasks'] = (int)$conn->query("SELECT COUNT(*) FROM todos")
+    ->fetchColumn();
+
+$customListsStmt = $conn->query("SELECT l.id, l.name, COUNT(t.id) AS task_count
+    FROM lists l
+    LEFT JOIN todos t ON t.list_id = l.id
+    GROUP BY l.id, l.name
+    ORDER BY l.name ASC");
+$customLists = [];
+$listNameById = [];
+while ($row = $customListsStmt->fetch(PDO::FETCH_ASSOC)) {
+    $id = (int)$row['id'];
+    $name = $row['name'];
+    $customLists[] = [
+        'id' => $id,
+        'name' => $name,
+        'count' => (int)$row['task_count'],
+        'active' => $view === 'list' && $selectedListId === $id,
+    ];
+    $listNameById[$id] = $name;
+}
+
+$whereClauses = [];
 $params = [];
-
-// Apply filters
-if($filter !== 'all'){
-    $today = date('Y-m-d');
-    
-    switch($filter){
-        case 'today':
-            $baseQuery .= " WHERE DATE(due_date) = ? AND checked = 0";
-            $countQuery .= " WHERE DATE(due_date) = ? AND checked = 0";
-            $params = [$today];
-            break;
-        case 'upcoming':
-            $baseQuery .= " WHERE due_date > ? AND checked = 0";
-            $countQuery .= " WHERE due_date > ? AND checked = 0";
-            $params = [$today];
-            break;
-        case 'overdue':
-            $baseQuery .= " WHERE due_date < ? AND checked = 0";
-            $countQuery .= " WHERE due_date < ? AND checked = 0";
-            $params = [$today];
-            break;
-        case 'completed':
-            $baseQuery .= " WHERE checked = 1";
-            $countQuery .= " WHERE checked = 1";
-            break;
-    }
-}
-
-// Apply search
-if(!empty($search)){
-    if(count($params) > 0){
-        $baseQuery .= " AND title LIKE ?";
-        $countQuery .= " AND title LIKE ?";
+if ($view === 'my-day') {
+    $whereClauses[] = 'DATE(COALESCE(due_date, date_time)) = ?';
+    $params[] = $today;
+} elseif ($view === 'important') {
+    $whereClauses[] = 'important = 1';
+} elseif ($view === 'planned') {
+    $whereClauses[] = 'due_date IS NOT NULL';
+} elseif ($view === 'list') {
+    if ($selectedListId > 0 && isset($listNameById[$selectedListId])) {
+        $whereClauses[] = 'list_id = ?';
+        $params[] = $selectedListId;
+        $currentList = $listNameById[$selectedListId];
     } else {
-        $baseQuery .= " WHERE title LIKE ?";
-        $countQuery .= " WHERE title LIKE ?";
+        $view = 'tasks';
+        $currentList = $viewTitleMap['tasks'];
     }
-    $params[] = "%".$search."%";
 }
 
-// Add ordering
-$baseQuery .= " ORDER BY checked ASC, due_date ASC, id DESC";
+$whereSql = $whereClauses ? ('WHERE ' . implode(' AND ', $whereClauses)) : '';
 
-// Execute queries
-$stmt = $conn->prepare($baseQuery);
+$extraClauses = [];
+if ($statusFilter === 'active') {
+    $extraClauses[] = 'checked = 0';
+} elseif ($statusFilter === 'completed') {
+    $extraClauses[] = 'checked = 1';
+}
+if ($searchQuery !== '') {
+    $extraClauses[] = 'title LIKE ?';
+    $params[] = '%' . $searchQuery . '%';
+}
+if ($extraClauses) {
+    $whereSql .= ($whereSql ? ' AND ' : 'WHERE ') . implode(' AND ', $extraClauses);
+}
+
+$orderSql = 'ORDER BY checked ASC, important DESC, due_date IS NULL ASC, due_date ASC, id DESC';
+if ($sortBy === 'due_desc') {
+    $orderSql = 'ORDER BY due_date IS NULL ASC, due_date DESC, id DESC';
+} elseif ($sortBy === 'newest') {
+    $orderSql = 'ORDER BY id DESC';
+} elseif ($sortBy === 'oldest') {
+    $orderSql = 'ORDER BY id ASC';
+} elseif ($sortBy === 'title') {
+    $orderSql = 'ORDER BY title ASC';
+}
+
+$sql = "SELECT id, title, description, date_time, due_date, reminder_at, checked, important, list_id
+        FROM todos
+        {$whereSql}
+        {$orderSql}";
+$stmt = $conn->prepare($sql);
 $stmt->execute($params);
-$todos = $stmt;
+$tasks = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$visibleCount = count($tasks);
+$completedVisibleCount = 0;
+foreach ($tasks as $taskRow) {
+    if ((int)$taskRow['checked'] === 1) {
+        $completedVisibleCount++;
+    }
+}
 
-$countStmt = $conn->prepare($countQuery);
-$countStmt->execute($params);
-$taskCount = $countStmt->fetch(PDO::FETCH_ASSOC)['count'];
-
-// Get all counts for sidebar
-$todayCount = $conn->query("SELECT COUNT(*) as count FROM todos WHERE DATE(due_date) = '".date('Y-m-d')."' AND checked = 0")->fetch(PDO::FETCH_ASSOC)['count'];
-$upcomingCount = $conn->query("SELECT COUNT(*) as count FROM todos WHERE due_date > '".date('Y-m-d')."' AND checked = 0")->fetch(PDO::FETCH_ASSOC)['count'];
-$overdueCount = $conn->query("SELECT COUNT(*) as count FROM todos WHERE due_date < '".date('Y-m-d')."' AND checked = 0")->fetch(PDO::FETCH_ASSOC)['count'];
-$completedCount = $conn->query("SELECT COUNT(*) as count FROM todos WHERE checked = 1")->fetch(PDO::FETCH_ASSOC)['count'];
-$allCount = $conn->query("SELECT COUNT(*) as count FROM todos")->fetch(PDO::FETCH_ASSOC)['count'];
+$navItems = [
+    ['key' => 'my-day', 'icon' => 'wb_sunny', 'label' => 'My Day', 'count' => $counts['my-day']],
+    ['key' => 'important', 'icon' => 'star', 'label' => 'Important', 'count' => $counts['important']],
+    ['key' => 'planned', 'icon' => 'calendar_month', 'label' => 'Planned', 'count' => $counts['planned']],
+    ['key' => 'tasks', 'icon' => 'task', 'label' => 'Tasks', 'count' => $counts['tasks']],
+];
 ?>
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="X-UA-Compatible" content="ie=edge">
-    <title>My Tasks - To-Do List</title>
-    <link rel="stylesheet" href="css/style.css">
+    <title>Tasks</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,0,0" />
+    <style>
+        :root { --brand-blue: #0078d7; }
+        body { font-family: 'Inter', sans-serif; }
+        .material-symbols-rounded { font-size: 20px; line-height: 1; vertical-align: middle; }
+        .task-detail-open { transform: translateX(0); }
+        .task-row:hover .task-star { color: #6b7280; }
+    </style>
 </head>
-<body>
-    <div class="container">
-        <!-- Sidebar -->
-        <div class="sidebar">
-            <h2>📋 My Tasks</h2>
-            
-            <div class="sidebar-section">
-                <div class="sidebar-section-title">Views</div>
-                <a href="index.php?filter=all" class="sidebar-item <?php echo $filter === 'all' ? 'active' : ''; ?>">
-                    <span class="sidebar-item-icon">📄</span>
-                    <span>All Tasks</span>
-                    <span class="sidebar-item-count"><?php echo $allCount; ?></span>
-                </a>
-                <a href="index.php?filter=today" class="sidebar-item <?php echo $filter === 'today' ? 'active' : ''; ?>">
-                    <span class="sidebar-item-icon">🌅</span>
-                    <span>Today</span>
-                    <span class="sidebar-item-count"><?php echo $todayCount; ?></span>
-                </a>
-                <a href="index.php?filter=upcoming" class="sidebar-item <?php echo $filter === 'upcoming' ? 'active' : ''; ?>">
-                    <span class="sidebar-item-icon">📅</span>
-                    <span>Upcoming</span>
-                    <span class="sidebar-item-count"><?php echo $upcomingCount; ?></span>
-                </a>
-                <a href="index.php?filter=overdue" class="sidebar-item <?php echo $filter === 'overdue' ? 'active' : ''; ?>">
-                    <span class="sidebar-item-icon">⚠️</span>
-                    <span>Overdue</span>
-                    <span class="sidebar-item-count"><?php echo $overdueCount; ?></span>
-                </a>
-                <a href="index.php?filter=completed" class="sidebar-item <?php echo $filter === 'completed' ? 'active' : ''; ?>">
-                    <span class="sidebar-item-icon">✅</span>
-                    <span>Completed</span>
-                    <span class="sidebar-item-count"><?php echo $completedCount; ?></span>
-                </a>
-            </div>
-
-            <div class="sidebar-section">
-                <div class="sidebar-section-title">Statistics</div>
-                <div class="stats-grid">
-                    <div class="stat-card">
-                        <span class="stat-card-value"><?php echo $allCount - $completedCount; ?></span>
-                        <span class="stat-card-label">Active</span>
-                    </div>
-                    <div class="stat-card">
-                        <span class="stat-card-value"><?php echo $completedCount; ?></span>
-                        <span class="stat-card-label">Done</span>
-                    </div>
-                    <div class="stat-card">
-                        <span class="stat-card-value"><?php echo round(($completedCount / max($allCount, 1)) * 100); ?>%</span>
-                        <span class="stat-card-label">Progress</span>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Main Content -->
-        <div class="main-content">
-            <div class="main-section">
-                <div class="header">
-                    <h1><?php 
-                        switch($filter){
-                            case 'today': echo '🌅 Today'; break;
-                            case 'upcoming': echo '📅 Upcoming'; break;
-                            case 'overdue': echo '⚠️ Overdue'; break;
-                            case 'completed': echo '✅ Completed'; break;
-                            default: echo '✓ My Tasks'; break;
-                        }
-                    ?></h1>
-                    <p><?php echo $taskCount; ?> task<?php echo $taskCount !== 1 ? 's' : ''; ?></p>
-                </div>
-
-                <div class="add-section">
-                    <form action="app/add.php" method="POST" autocomplete="off">
-                        <?php if(isset($_GET['mess']) && $_GET['mess'] == 'error'){ ?>
-                            <input type="text" 
-                                 name="title" 
-                                 style="border-color: #ff6666"
-                                 placeholder="Task name required..." />
-                        <?php } else { ?>
-                            <input type="text" 
-                                 name="title" 
-                                 placeholder="Add a new task..." />
-                        <?php } ?>
-                        <select name="priority" style="height: 44px; border: 1px solid #d0d0d0; border-radius: 6px; padding: 0 10px; font-size: 14px;">
-                            <option value="low">Low</option>
-                            <option value="normal" selected>Normal</option>
-                            <option value="high">High</option>
-                        </select>
-                        <input type="date" name="due_date" style="height: 44px; border: 1px solid #d0d0d0; border-radius: 6px; padding: 0 10px; font-size: 14px;">
-                        <button type="submit">Add &nbsp; <span>+</span></button>
-                    </form>
-                </div>
-
-                <div class="filter-bar">
-                    <form method="GET" style="display: flex; gap: 15px; width: 100%; flex-wrap: wrap;">
-                        <input type="hidden" name="filter" value="<?php echo htmlspecialchars($filter); ?>">
-                        <div class="filter-group">
-                            <input type="text" class="search-box" name="search" placeholder="Search tasks..." value="<?php echo htmlspecialchars($search); ?>">
-                        </div>
-                        <button type="submit" style="height: 32px; padding: 0 15px; background: #0078d4; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-size: 13px;">Search</button>
-                        <?php if(!empty($search)): ?>
-                            <a href="index.php?filter=<?php echo htmlspecialchars($filter); ?>" style="height: 32px; padding: 0 15px; background: #e7e6e6; color: #333; border: none; border-radius: 4px; cursor: pointer; font-size: 13px; text-decoration: none; display: flex; align-items: center;">Clear</a>
-                        <?php endif; ?>
-                    </form>
-                </div>
-
-                <div class="show-todo-section">
-                    <?php if($taskCount <= 0){ ?>
-                        <div class="todo-item" style="justify-content: center; align-items: center; flex-direction: column; border-bottom: none; padding: 0; min-height: 350px;">
-                            <div class="empty">
-                                <p style="font-size: 48px; margin-bottom: 15px; margin: 0;">📋</p>
-                                <p>No tasks found. <?php echo !empty($search) ? 'Try a different search.' : 'Add one to get started!'; ?></p>
-                            </div>
-                        </div>
-                    <?php } ?>
-
-                    <?php 
-                    while($todo = $todos->fetch(PDO::FETCH_ASSOC)) { 
-                        $dueDateDisplay = '';
-                        if(isset($todo['due_date']) && $todo['due_date']){
-                            $dueDate = new DateTime($todo['due_date']);
-                            $today = new DateTime();
-                            $interval = $dueDate->diff($today);
-                            
-                            if($dueDate->format('Y-m-d') === $today->format('Y-m-d')){
-                                $dueDateDisplay = 'Today';
-                            } elseif($dueDate > $today){
-                                $dueDateDisplay = 'Due ' . $dueDate->format('M d');
-                            } else {
-                                $dueDateDisplay = 'Overdue';
-                            }
-                        }
-                    ?>
-                        <div class="todo-item <?php echo $todo['checked'] ? 'completed' : ''; ?>">
-                            <input type="checkbox"
-                                   class="check-box"
-                                   data-todo-id="<?php echo $todo['id']; ?>"
-                                   <?php echo $todo['checked'] ? 'checked' : ''; ?> />
-                            <div class="todo-content">
-                                <h2><?php echo htmlspecialchars($todo['title']); ?></h2>
-                                <div class="todo-meta">
-                                    <span class="todo-date">📅 <?php echo $todo['date_time'] ? date('M d, g:i A', strtotime($todo['date_time'])) : ''; ?></span>
-                                    <?php if($dueDateDisplay): ?>
-                                        <span class="todo-date">⏰ <?php echo $dueDateDisplay; ?></span>
-                                    <?php endif; ?>
-                                    <span class="todo-priority priority-<?php echo htmlspecialchars($todo['priority'] ?? 'normal'); ?>">
-                                        <?php echo ucfirst(htmlspecialchars($todo['priority'] ?? 'normal')); ?> Priority
-                                    </span>
-                                </div>
-                            </div>
-                            <button class="remove-to-do" id="<?php echo $todo['id']; ?>">✕</button>
-                        </div>
-                    <?php } ?>
-                </div>
-            </div>
+<body class="bg-gray-50 text-gray-900 antialiased">
+    <div class="h-screen overflow-hidden">
+        <div class="flex h-full">
+            <?php include __DIR__ . '/components/sidebar.php'; ?>
+            <?php include __DIR__ . '/components/main_list.php'; ?>
+            <?php include __DIR__ . '/components/task_detail.php'; ?>
         </div>
     </div>
 
-    <script src="js/jquery-3.2.1.min.js"></script>
-
     <script>
-        $(document).ready(function(){
-            $('.remove-to-do').click(function(){
-                const id = $(this).attr('id');
-                const item = $(this).closest('.todo-item');
-                
-                $.post("app/remove.php", 
-                      {
-                          id: id
-                      },
-                      (data) => {
-                         if(data){
-                             item.fadeOut(300, function(){
-                                 $(this).remove();
-                                 location.reload();
-                             });
-                         }
-                      }
-                );
+        const sidebar = document.getElementById('leftSidebar');
+        const sidebarBackdrop = document.getElementById('sidebarBackdrop');
+        const sidebarToggle = document.getElementById('sidebarToggle');
+        const detailPanel = document.getElementById('taskDetailPanel');
+        const detailCloseButton = document.getElementById('detailClose');
+        const taskList = document.getElementById('taskList');
+        const addTaskForm = document.getElementById('addTaskForm');
+        const addTaskInput = document.getElementById('taskInput');
+        const detailSaveButton = document.getElementById('detailSave');
+        const detailDeleteButton = document.getElementById('detailDelete');
+        const detailTitleInput = document.getElementById('detailTitle');
+        const detailDueInput = document.getElementById('detailDue');
+        const detailReminderInput = document.getElementById('detailReminder');
+        const detailNotesInput = document.getElementById('detailNotes');
+        const addListButton = document.getElementById('addListButton');
+        const currentListIdInput = document.getElementById('currentListId');
+        const clearCompletedBtn = document.getElementById('clearCompletedBtn');
+        const currentView = <?php echo json_encode($view); ?>;
+        const currentListId = <?php echo json_encode($selectedListId); ?>;
+        const currentSearch = <?php echo json_encode($searchQuery); ?>;
+
+        let selectedTaskRow = null;
+
+        function setDetailEnabled(enabled) {
+            detailSaveButton.disabled = !enabled;
+            detailDeleteButton.disabled = !enabled;
+        }
+
+        function resetDetailForm() {
+            detailTitleInput.value = '';
+            detailDueInput.value = '';
+            detailReminderInput.value = '';
+            detailNotesInput.value = '';
+            setDetailEnabled(false);
+        }
+
+        function setTaskComplete(row, complete) {
+            const checkIcon = row.querySelector('.js-check-icon');
+            const title = row.querySelector('.js-task-title');
+            row.dataset.completed = complete ? '1' : '0';
+            checkIcon.textContent = complete ? 'check_circle' : 'radio_button_unchecked';
+            checkIcon.classList.toggle('text-blue-600', complete);
+            checkIcon.classList.toggle('text-gray-400', !complete);
+            title.classList.toggle('line-through', complete);
+            title.classList.toggle('text-gray-400', complete);
+        }
+
+        function setTaskImportant(row, important) {
+            const star = row.querySelector('.js-star-icon');
+            row.dataset.important = important ? '1' : '0';
+            star.textContent = important ? 'star' : 'star_outline';
+            star.classList.toggle('text-blue-600', important);
+            star.classList.toggle('text-gray-400', !important);
+        }
+
+        function updateTaskDueLabel(row) {
+            const dueLabel = row.querySelector('.js-due-label');
+            dueLabel.textContent = row.dataset.dueLabel || 'No due date';
+        }
+
+        function openTaskDetail(row) {
+            selectedTaskRow = row;
+            detailTitleInput.value = row.dataset.title || '';
+            detailDueInput.value = row.dataset.dueDate || '';
+            detailReminderInput.value = row.dataset.reminderAt || '';
+            detailNotesInput.value = row.dataset.notes || '';
+            setDetailEnabled(true);
+            detailPanel.classList.remove('translate-x-full');
+            detailPanel.classList.add('task-detail-open');
+        }
+
+        function closeTaskDetail() {
+            selectedTaskRow = null;
+            resetDetailForm();
+            detailPanel.classList.add('translate-x-full');
+            detailPanel.classList.remove('task-detail-open');
+        }
+
+        async function postForm(url, payload) {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                body: new URLSearchParams(payload)
+            });
+            const data = await response.json();
+            if (!data.ok) {
+                throw new Error(data.message || 'Request failed');
+            }
+            return data;
+        }
+
+        function bindTaskRow(row) {
+            row.addEventListener('click', function () {
+                openTaskDetail(row);
             });
 
-            $(".check-box").click(function(e){
-                const id = $(this).attr('data-todo-id');
-                const item = $(this).closest('.todo-item');
-                
-                $.post('app/check.php', 
-                      {
-                          id: id
-                      },
-                      (data) => {
-                          if(data != 'error'){
-                              if(data === '1'){
-                                  item.removeClass('completed');
-                              }else {
-                                  item.addClass('completed');
-                              }
-                              location.reload();
-                          }
-                      }
-                );
+            const checkBtn = row.querySelector('.js-check');
+            checkBtn.addEventListener('click', async function (event) {
+                event.stopPropagation();
+                const taskId = row.dataset.taskId;
+                const desired = row.dataset.completed !== '1' ? '1' : '0';
+
+                try {
+                    const data = await postForm('app/check.php', { id: taskId, checked: desired });
+                    setTaskComplete(row, data.checked === 1);
+                } catch (error) {
+                    console.error(error);
+                }
             });
+
+            const starBtn = row.querySelector('.js-star');
+            starBtn.addEventListener('click', async function (event) {
+                event.stopPropagation();
+                const taskId = row.dataset.taskId;
+                const desired = row.dataset.important !== '1' ? '1' : '0';
+
+                try {
+                    const data = await postForm('app/important.php', { id: taskId, important: desired });
+                    setTaskImportant(row, data.important === 1);
+                } catch (error) {
+                    console.error(error);
+                }
+            });
+        }
+
+        document.querySelectorAll('.task-row').forEach(bindTaskRow);
+        resetDetailForm();
+
+        detailCloseButton.addEventListener('click', closeTaskDetail);
+
+        sidebarToggle.addEventListener('click', function () {
+            sidebar.classList.toggle('-translate-x-full');
+            sidebarBackdrop.classList.toggle('hidden');
+        });
+
+        sidebarBackdrop.addEventListener('click', function () {
+            sidebar.classList.add('-translate-x-full');
+            sidebarBackdrop.classList.add('hidden');
+        });
+
+        addTaskForm.addEventListener('submit', async function (event) {
+            event.preventDefault();
+            const title = addTaskInput.value.trim();
+            if (!title) {
+                return;
+            }
+
+            try {
+                const data = await postForm('app/add.php', {
+                    title: title,
+                    priority: 'normal',
+                    list_id: currentListIdInput ? currentListIdInput.value : ''
+                });
+                const task = data.task;
+                const item = document.createElement('li');
+                item.className = 'task-row flex cursor-pointer items-center gap-3 border-b border-gray-200 px-2 py-3 hover:bg-gray-50';
+                item.dataset.taskId = String(task.id);
+                item.dataset.completed = '0';
+                item.dataset.important = '0';
+                item.dataset.title = task.title;
+                item.dataset.dueDate = '';
+                item.dataset.dueLabel = 'No due date';
+                item.dataset.reminderAt = '';
+                item.dataset.notes = '';
+                item.innerHTML = `
+                    <button type="button" class="js-check rounded-full p-0.5" aria-label="Toggle Complete">
+                        <span class="material-symbols-rounded js-check-icon text-gray-400">radio_button_unchecked</span>
+                    </button>
+                    <div class="min-w-0 flex-1">
+                        <p class="js-task-title truncate text-sm text-gray-800"></p>
+                        <p class="js-due-label mt-1 text-xs text-gray-500">No due date</p>
+                    </div>
+                    <button type="button" class="js-star task-star rounded p-1 transition-colors" aria-label="Toggle Important">
+                        <span class="material-symbols-rounded js-star-icon text-gray-400">star_outline</span>
+                    </button>
+                `;
+                item.querySelector('.js-task-title').textContent = task.title;
+
+                taskList.prepend(item);
+                bindTaskRow(item);
+                addTaskInput.value = '';
+            } catch (error) {
+                console.error(error);
+            }
+        });
+
+        if (addListButton) {
+            addListButton.addEventListener('click', async function () {
+                const name = window.prompt('New list name');
+                if (!name || !name.trim()) {
+                    return;
+                }
+
+                try {
+                    const data = await postForm('app/add_list.php', { name: name.trim() });
+                    window.location.href = `?view=list&list_id=${encodeURIComponent(data.list.id)}`;
+                } catch (error) {
+                    console.error(error);
+                    window.alert(error.message || 'Could not create list.');
+                }
+            });
+        }
+
+        if (clearCompletedBtn) {
+            clearCompletedBtn.addEventListener('click', async function () {
+                try {
+                    clearCompletedBtn.disabled = true;
+                    await postForm('app/clear_completed.php', {
+                        view: currentView,
+                        list_id: currentListId,
+                        q: currentSearch
+                    });
+                    window.location.reload();
+                } catch (error) {
+                    console.error(error);
+                    clearCompletedBtn.disabled = false;
+                }
+            });
+        }
+
+        detailSaveButton.addEventListener('click', async function () {
+            if (!selectedTaskRow) {
+                return;
+            }
+
+            const payload = {
+                id: selectedTaskRow.dataset.taskId,
+                title: detailTitleInput.value.trim(),
+                due_date: detailDueInput.value,
+                reminder_at: detailReminderInput.value,
+                description: detailNotesInput.value
+            };
+
+            try {
+                const data = await postForm('app/update_task.php', payload);
+                selectedTaskRow.dataset.title = data.task.title;
+                selectedTaskRow.dataset.dueDate = data.task.due_date || '';
+                selectedTaskRow.dataset.dueLabel = data.task.due_label;
+                selectedTaskRow.dataset.reminderAt = data.task.reminder_at || '';
+                selectedTaskRow.dataset.notes = data.task.description || '';
+                selectedTaskRow.querySelector('.js-task-title').textContent = data.task.title;
+                updateTaskDueLabel(selectedTaskRow);
+                closeTaskDetail();
+            } catch (error) {
+                console.error(error);
+            }
+        });
+
+        detailDeleteButton.addEventListener('click', async function () {
+            if (!selectedTaskRow) {
+                return;
+            }
+
+            try {
+                await postForm('app/remove.php', { id: selectedTaskRow.dataset.taskId });
+                selectedTaskRow.remove();
+                closeTaskDetail();
+            } catch (error) {
+                console.error(error);
+            }
         });
     </script>
 </body>
