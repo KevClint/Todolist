@@ -2,7 +2,8 @@
     <div class="flex h-full flex-col">
         <div class="border-b border-gray-200 px-5 py-4">
             <p class="text-xs uppercase tracking-wide text-gray-500">Workspace</p>
-            <p class="mt-1 text-sm font-semibold text-gray-900">Clint Lorenzo</p>
+            <p class="mt-1 text-sm font-semibold text-gray-900"><?php echo htmlspecialchars($currentUser['full_name']); ?></p>
+            <p class="mt-0.5 text-xs text-gray-500"><?php echo htmlspecialchars($currentUser['email']); ?></p>
         </div>
 
         <nav class="px-3 py-3">
@@ -33,6 +34,12 @@
                     </a>
                 <?php endforeach; ?>
             </div>
+        </div>
+        <div class="mt-auto border-t border-gray-200 px-5 py-3">
+            <a href="logout.php" class="flex items-center gap-2 rounded-md px-2 py-2 text-sm text-gray-700 hover:bg-gray-100">
+                <span class="material-symbols-rounded text-gray-500">logout</span>
+                Sign out
+            </a>
         </div>
     </div>
 </aside>

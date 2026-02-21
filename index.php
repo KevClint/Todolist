@@ -1,5 +1,26 @@
 <?php
 require __DIR__ . '/db_conn.php';
+require __DIR__ . '/includes/auth.php';
+
+auth_ensure_schema($conn);
+$currentUser = auth_require_user();
+$currentUserId = (int)$currentUser['id'];
+
+$ownedTasksStmt = $conn->prepare("SELECT COUNT(*) FROM todos WHERE user_id = ?");
+$ownedTasksStmt->execute([$currentUserId]);
+$ownedTasks = (int)$ownedTasksStmt->fetchColumn();
+if ($ownedTasks === 0) {
+    $claimTasksStmt = $conn->prepare("UPDATE todos SET user_id = ? WHERE user_id IS NULL");
+    $claimTasksStmt->execute([$currentUserId]);
+}
+
+$ownedListsStmt = $conn->prepare("SELECT COUNT(*) FROM lists WHERE user_id = ?");
+$ownedListsStmt->execute([$currentUserId]);
+$ownedLists = (int)$ownedListsStmt->fetchColumn();
+if ($ownedLists === 0) {
+    $claimListsStmt = $conn->prepare("UPDATE lists SET user_id = ? WHERE user_id IS NULL");
+    $claimListsStmt->execute([$currentUserId]);
+}
 
 function ensureColumn(PDO $conn, string $column, string $definition): void
 {
@@ -12,17 +33,29 @@ function ensureColumn(PDO $conn, string $column, string $definition): void
 
 $conn->exec("CREATE TABLE IF NOT EXISTS lists (
     id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    user_id INT UNSIGNED NULL DEFAULT NULL,
     name VARCHAR(120) NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
-    UNIQUE KEY uniq_lists_name (name)
+    KEY idx_lists_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
 ensureColumn($conn, 'important', 'TINYINT(1) NOT NULL DEFAULT 0');
 ensureColumn($conn, 'reminder_at', 'DATETIME NULL DEFAULT NULL');
 ensureColumn($conn, 'list_id', 'INT UNSIGNED NULL DEFAULT NULL');
+ensureColumn($conn, 'user_id', 'INT UNSIGNED NULL DEFAULT NULL');
+$listUserStmt = $conn->prepare("SHOW COLUMNS FROM lists LIKE 'user_id'");
+$listUserStmt->execute();
+if (!$listUserStmt->fetch(PDO::FETCH_ASSOC)) {
+    $conn->exec("ALTER TABLE lists ADD COLUMN user_id INT UNSIGNED NULL DEFAULT NULL");
+}
 
-$conn->exec("INSERT IGNORE INTO lists(name) VALUES ('Work'), ('Personal'), ('Errands')");
+$seedStmt = $conn->prepare("SELECT COUNT(*) FROM lists WHERE user_id = ?");
+$seedStmt->execute([$currentUserId]);
+if ((int)$seedStmt->fetchColumn() === 0) {
+    $insertSeed = $conn->prepare("INSERT IGNORE INTO lists(user_id, name) VALUES (?, ?), (?, ?), (?, ?)");
+    $insertSeed->execute([$currentUserId, 'Work', $currentUserId, 'Personal', $currentUserId, 'Errands']);
+}
 
 $view = $_GET['view'] ?? 'my-day';
 $selectedListId = isset($_GET['list_id']) ? (int)$_GET['list_id'] : 0;
@@ -58,20 +91,29 @@ $counts = [
     'tasks' => 0,
 ];
 
-$counts['my-day'] = (int)$conn->query("SELECT COUNT(*) FROM todos WHERE DATE(COALESCE(due_date, date_time)) = CURDATE()")
-    ->fetchColumn();
-$counts['important'] = (int)$conn->query("SELECT COUNT(*) FROM todos WHERE important = 1")
-    ->fetchColumn();
-$counts['planned'] = (int)$conn->query("SELECT COUNT(*) FROM todos WHERE due_date IS NOT NULL")
-    ->fetchColumn();
-$counts['tasks'] = (int)$conn->query("SELECT COUNT(*) FROM todos")
-    ->fetchColumn();
+$countMyDay = $conn->prepare("SELECT COUNT(*) FROM todos WHERE user_id = ? AND DATE(COALESCE(due_date, date_time)) = CURDATE()");
+$countMyDay->execute([$currentUserId]);
+$counts['my-day'] = (int)$countMyDay->fetchColumn();
 
-$customListsStmt = $conn->query("SELECT l.id, l.name, COUNT(t.id) AS task_count
+$countImportant = $conn->prepare("SELECT COUNT(*) FROM todos WHERE user_id = ? AND important = 1");
+$countImportant->execute([$currentUserId]);
+$counts['important'] = (int)$countImportant->fetchColumn();
+
+$countPlanned = $conn->prepare("SELECT COUNT(*) FROM todos WHERE user_id = ? AND due_date IS NOT NULL");
+$countPlanned->execute([$currentUserId]);
+$counts['planned'] = (int)$countPlanned->fetchColumn();
+
+$countTasks = $conn->prepare("SELECT COUNT(*) FROM todos WHERE user_id = ?");
+$countTasks->execute([$currentUserId]);
+$counts['tasks'] = (int)$countTasks->fetchColumn();
+
+$customListsStmt = $conn->prepare("SELECT l.id, l.name, COUNT(t.id) AS task_count
     FROM lists l
-    LEFT JOIN todos t ON t.list_id = l.id
+    LEFT JOIN todos t ON t.list_id = l.id AND t.user_id = l.user_id
+    WHERE l.user_id = ?
     GROUP BY l.id, l.name
     ORDER BY l.name ASC");
+$customListsStmt->execute([$currentUserId]);
 $customLists = [];
 $listNameById = [];
 while ($row = $customListsStmt->fetch(PDO::FETCH_ASSOC)) {
@@ -86,8 +128,8 @@ while ($row = $customListsStmt->fetch(PDO::FETCH_ASSOC)) {
     $listNameById[$id] = $name;
 }
 
-$whereClauses = [];
-$params = [];
+$whereClauses = ['user_id = ?'];
+$params = [$currentUserId];
 if ($view === 'my-day') {
     $whereClauses[] = 'DATE(COALESCE(due_date, date_time)) = ?';
     $params[] = $today;

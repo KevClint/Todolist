@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 $isAjax = strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'xmlhttprequest';
 $title = trim($_POST['title'] ?? '');
@@ -18,15 +18,17 @@ if ($title === '') {
     exit;
 }
 
-try {
-    $checkListColumn = $conn->prepare("SHOW COLUMNS FROM todos LIKE 'list_id'");
-    $checkListColumn->execute();
-    if (!$checkListColumn->fetch(PDO::FETCH_ASSOC)) {
-        $conn->exec('ALTER TABLE todos ADD COLUMN list_id INT UNSIGNED NULL DEFAULT NULL');
+if ($listId) {
+    $listCheck = $conn->prepare('SELECT id FROM lists WHERE id = ? AND user_id = ?');
+    $listCheck->execute([$listId, $currentUserId]);
+    if (!$listCheck->fetch(PDO::FETCH_ASSOC)) {
+        $listId = null;
     }
+}
 
-    $stmt = $conn->prepare('INSERT INTO todos(title, priority, due_date, list_id) VALUES(?, ?, ?, ?)');
-    $stmt->execute([$title, $priority, $dueDate, $listId]);
+try {
+    $stmt = $conn->prepare('INSERT INTO todos(title, priority, due_date, list_id, user_id) VALUES(?, ?, ?, ?, ?)');
+    $stmt->execute([$title, $priority, $dueDate, $listId, $currentUserId]);
     $newId = (int)$conn->lastInsertId();
 
     if ($isAjax) {

@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 header('Content-Type: application/json');
 
@@ -7,8 +7,8 @@ $view = $_POST['view'] ?? 'tasks';
 $listId = (int)($_POST['list_id'] ?? 0);
 $searchQuery = trim($_POST['q'] ?? '');
 
-$where = ['checked = 1'];
-$params = [];
+$where = ['checked = 1', 'user_id = ?'];
+$params = [$currentUserId];
 
 if ($view === 'my-day') {
     $where[] = 'DATE(COALESCE(due_date, date_time)) = CURDATE()';

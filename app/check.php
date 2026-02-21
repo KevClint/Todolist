@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 header('Content-Type: application/json');
 
@@ -11,8 +11,8 @@ if ($id <= 0) {
 }
 
 try {
-    $todoStmt = $conn->prepare('SELECT checked FROM todos WHERE id = ?');
-    $todoStmt->execute([$id]);
+    $todoStmt = $conn->prepare('SELECT checked FROM todos WHERE id = ? AND user_id = ?');
+    $todoStmt->execute([$id, $currentUserId]);
     $todo = $todoStmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$todo) {
@@ -24,8 +24,8 @@ try {
     $checked = isset($_POST['checked']) ? (int)$_POST['checked'] : (((int)$todo['checked'] === 1) ? 0 : 1);
     $checked = $checked === 1 ? 1 : 0;
 
-    $stmt = $conn->prepare('UPDATE todos SET checked = ? WHERE id = ?');
-    $stmt->execute([$checked, $id]);
+    $stmt = $conn->prepare('UPDATE todos SET checked = ? WHERE id = ? AND user_id = ?');
+    $stmt->execute([$checked, $id, $currentUserId]);
 
     echo json_encode(['ok' => true, 'checked' => $checked]);
 } catch (PDOException $e) {

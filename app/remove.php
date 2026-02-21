@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 $isAjax = strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'xmlhttprequest';
 $id = (int)($_POST['id'] ?? 0);
@@ -16,16 +16,21 @@ if ($id <= 0) {
 }
 
 try {
-    $stmt = $conn->prepare('DELETE FROM todos WHERE id = ?');
-    $stmt->execute([$id]);
+    $stmt = $conn->prepare('DELETE FROM todos WHERE id = ? AND user_id = ?');
+    $stmt->execute([$id, $currentUserId]);
 
     if ($isAjax) {
         header('Content-Type: application/json');
+        if ($stmt->rowCount() === 0) {
+            http_response_code(404);
+            echo json_encode(['ok' => false, 'message' => 'Task not found.']);
+            exit;
+        }
         echo json_encode(['ok' => true]);
         exit;
     }
 
-    echo 1;
+    echo $stmt->rowCount() > 0 ? 1 : 0;
 } catch (PDOException $e) {
     if ($isAjax) {
         header('Content-Type: application/json');

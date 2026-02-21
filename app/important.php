@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 header('Content-Type: application/json');
 
@@ -11,14 +11,8 @@ if ($id <= 0) {
 }
 
 try {
-    $checkColumn = $conn->prepare("SHOW COLUMNS FROM todos LIKE 'important'");
-    $checkColumn->execute();
-    if (!$checkColumn->fetch(PDO::FETCH_ASSOC)) {
-        $conn->exec('ALTER TABLE todos ADD COLUMN important TINYINT(1) NOT NULL DEFAULT 0');
-    }
-
-    $todoStmt = $conn->prepare('SELECT important FROM todos WHERE id = ?');
-    $todoStmt->execute([$id]);
+    $todoStmt = $conn->prepare('SELECT important FROM todos WHERE id = ? AND user_id = ?');
+    $todoStmt->execute([$id, $currentUserId]);
     $todo = $todoStmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$todo) {
@@ -30,8 +24,8 @@ try {
     $important = isset($_POST['important']) ? (int)$_POST['important'] : (((int)$todo['important'] === 1) ? 0 : 1);
     $important = $important === 1 ? 1 : 0;
 
-    $stmt = $conn->prepare('UPDATE todos SET important = ? WHERE id = ?');
-    $stmt->execute([$important, $id]);
+    $stmt = $conn->prepare('UPDATE todos SET important = ? WHERE id = ? AND user_id = ?');
+    $stmt->execute([$important, $id, $currentUserId]);
 
     echo json_encode(['ok' => true, 'important' => $important]);
 } catch (PDOException $e) {

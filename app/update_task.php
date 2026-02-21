@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 header('Content-Type: application/json');
 
@@ -19,14 +19,18 @@ $dueDate = $dueDate !== '' ? $dueDate : null;
 $reminderAt = $reminderAt !== '' ? str_replace('T', ' ', $reminderAt) . ':00' : null;
 
 try {
-    $checkReminderColumn = $conn->prepare("SHOW COLUMNS FROM todos LIKE 'reminder_at'");
-    $checkReminderColumn->execute();
-    if (!$checkReminderColumn->fetch(PDO::FETCH_ASSOC)) {
-        $conn->exec('ALTER TABLE todos ADD COLUMN reminder_at DATETIME NULL DEFAULT NULL');
-    }
+    $stmt = $conn->prepare('UPDATE todos SET title = ?, description = ?, due_date = ?, reminder_at = ? WHERE id = ? AND user_id = ?');
+    $stmt->execute([$title, $description, $dueDate, $reminderAt, $id, $currentUserId]);
 
-    $stmt = $conn->prepare('UPDATE todos SET title = ?, description = ?, due_date = ?, reminder_at = ? WHERE id = ?');
-    $stmt->execute([$title, $description, $dueDate, $reminderAt, $id]);
+    if ($stmt->rowCount() === 0) {
+        $checkStmt = $conn->prepare('SELECT id FROM todos WHERE id = ? AND user_id = ?');
+        $checkStmt->execute([$id, $currentUserId]);
+        if (!$checkStmt->fetch(PDO::FETCH_ASSOC)) {
+            http_response_code(404);
+            echo json_encode(['ok' => false, 'message' => 'Task not found.']);
+            exit;
+        }
+    }
 
     $dueLabel = $dueDate ? date('D, M j', strtotime($dueDate)) : 'No due date';
 
@@ -38,7 +42,7 @@ try {
             'description' => $description,
             'due_date' => $dueDate,
             'due_label' => $dueLabel,
-            'reminder_at' => $reminderAt ? date('Y-m-d\TH:i', strtotime($reminderAt)) : null,
+            'reminder_at' => $reminderAt ? date('Y-m-d\\TH:i', strtotime($reminderAt)) : null,
         ]
     ]);
 } catch (PDOException $e) {

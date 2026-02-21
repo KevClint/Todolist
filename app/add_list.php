@@ -1,5 +1,5 @@
 <?php
-require __DIR__ . '/../db_conn.php';
+require __DIR__ . '/bootstrap.php';
 
 header('Content-Type: application/json');
 
@@ -17,16 +17,8 @@ if (mb_strlen($name) > 120) {
 }
 
 try {
-    $conn->exec("CREATE TABLE IF NOT EXISTS lists (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        name VARCHAR(120) NOT NULL,
-        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (id),
-        UNIQUE KEY uniq_lists_name (name)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-
-    $stmt = $conn->prepare('INSERT INTO lists(name) VALUES(?)');
-    $stmt->execute([$name]);
+    $stmt = $conn->prepare('INSERT INTO lists(user_id, name) VALUES(?, ?)');
+    $stmt->execute([$currentUserId, $name]);
     $id = (int)$conn->lastInsertId();
 
     echo json_encode([
@@ -37,7 +29,7 @@ try {
         ]
     ]);
 } catch (PDOException $e) {
-    if ((int)$e->errorInfo[1] === 1062) {
+    if ((int)($e->errorInfo[1] ?? 0) === 1062) {
         http_response_code(409);
         echo json_encode(['ok' => false, 'message' => 'A list with this name already exists.']);
         exit;

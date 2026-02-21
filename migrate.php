@@ -1,7 +1,10 @@
 <?php
 require 'db_conn.php';
+require __DIR__ . '/includes/auth.php';
 
 try {
+    auth_ensure_schema($conn);
+
     $columns = $conn->query('SHOW COLUMNS FROM todos')->fetchAll(PDO::FETCH_COLUMN);
 
     if (!in_array('priority', $columns, true)) {
@@ -34,15 +37,10 @@ try {
         echo 'Added list_id column<br>';
     }
 
-    $conn->exec("CREATE TABLE IF NOT EXISTS lists (
-        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-        name VARCHAR(120) NOT NULL,
-        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (id),
-        UNIQUE KEY uniq_lists_name (name)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-
-    $conn->exec("INSERT IGNORE INTO lists(name) VALUES ('Work'), ('Personal'), ('Errands')");
+    if (!in_array('user_id', $columns, true)) {
+        $conn->exec('ALTER TABLE todos ADD COLUMN user_id INT UNSIGNED NULL DEFAULT NULL');
+        echo 'Added user_id column to todos<br>';
+    }
 
     echo 'Database migration completed successfully!<br>';
     echo "<a href='index.php'>Go back to tasks</a>";
